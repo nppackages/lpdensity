@@ -2,6 +2,23 @@
 
 Notable project changes are listed from newest to oldest.
 
+## 2026-12-24 - Python 3.0.1
+
+- Corrected bandwidths for the uniform and Epanechnikov kernels, integrated
+  direct plug-in selection, and sampling weights in the pilot fits.
+- Corrected bandwidths and standard errors with `massPoints=False`, including
+  samples with tied observations. Both estimators now use all 19 default
+  grid points from the 5th through the 95th percentile.
+- Fixed bandwidth selection for the distribution function and higher
+  derivatives. Aligned the numerical integration and optimization settings
+  with R.
+- Matched the reported window counts to the observations used in the fit.
+  Estimates and standard errors are missing when too few distinct values
+  have positive weight for the requested polynomial degree.
+
+Thanks to Charles Coverdale (@charlescoverdale) for the examples and proposed
+fixes in [issue #6](https://github.com/nppackages/lpdensity/issues/6).
+
 ## 2026-05-23 - CRAN Patch Release
 
 - Bumped package versions for the CRAN patch release: Python `3.0.1`, R `3.0.1`, and Stata `3.0.1`.

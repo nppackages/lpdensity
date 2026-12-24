@@ -30,7 +30,7 @@ def lpbwdensity(
              data : vector
                     Numeric vector or one dimensional matrix/data frame, the raw data.
              grid : vector
-                    Numeric, specifies the grid of evaluation points. When set to default, grid points will be chosen as 0.05-0.95 percentiles of the data, with a step size of 0.05.
+                    Numeric evaluation points. The default grid contains 19 quantiles from the 5th to the 95th percentile in steps of 5 percentage points.
              p : int
                     Nonnegative integer, specifies the order of the local polynomial used to construct point estimates. (Default is *2*.)
              v : int
@@ -64,11 +64,11 @@ def lpbwdensity(
              Cweights : vector
                     Numeric vector, specifies the weights used
                for counterfactual distribution construction. Should have the same length as the data.
-               This option will be ignored if *bwselect* is *"mse-rot"* or *"imse-rot"*.
+               Rule-of-thumb selectors use these weights to fit the Gaussian reference model.
              Pweights : vector
                     Numeric vector, specifies the weights used
                in sampling. Should have the same length as the data.
-               This option will be ignored if *bwselect* is *"mse-rot"* or *"imse-rot"*.
+               Rule-of-thumb selectors use these weights to fit the Gaussian reference model.
 
     Returns
     -------
@@ -85,7 +85,7 @@ def lpbwdensity(
 
     # grid
     if grid is None:
-        grid = np.quantile(data, np.arange(0.05, 0.95, 0.05))
+        grid = np.quantile(data, np.linspace(0.05, 0.95, 19))
         ng = len(grid)
     else:
         grid = as_numeric_vector(grid, "Grid points")
@@ -252,16 +252,17 @@ def lpbwdensity(
     bw = np.asarray(bw, dtype=float).reshape(-1)
     BW = pd.DataFrame({"grid": grid, "bw": bw})
 
-    data_sorted = np.sort(data)
-    dataUnique = np.unique(data_sorted)
-    lower = grid - bw
-    upper = grid + bw
-    BW["nh"] = np.searchsorted(data_sorted, upper, side="right") - np.searchsorted(
-        data_sorted, lower, side="left"
-    )
-    BW["nhu"] = np.searchsorted(dataUnique, upper, side="right") - np.searchsorted(
-        dataUnique, lower, side="left"
-    )
+    # Match the fit's distance test. Computing grid +/- bw can round a
+    # boundary observation out of the window even when its distance is bw.
+    values, counts = np.unique(data, return_counts=True)
+    nh = np.empty(ng, dtype=int)
+    nhu = np.empty(ng, dtype=int)
+    for j, (point, width) in enumerate(zip(grid, bw)):
+        inside = np.abs(values - point) <= width
+        nh[j] = counts[inside].sum()
+        nhu[j] = np.count_nonzero(inside)
+    BW["nh"] = nh
+    BW["nhu"] = nhu
 
     return bw_output(
         BW,

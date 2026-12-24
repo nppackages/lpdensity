@@ -84,7 +84,7 @@ def lpdensity(
     data : vector
             Numeric vector or one dimensional matrix/data frame, the raw data.
     grid : number or vector
-            Numeric, specifies the grid of evaluation points. When set to default, grid points will be chosen as 0.05-0.95 percentiles of the data, with a step size of 0.05.
+            Numeric evaluation points. The default grid contains 19 quantiles from the 5th to the 95th percentile in steps of 5 percentage points.
     bw : number or vector
             Numeric, specifies the bandwidth used for estimation. Can be (1) a positive scalar (common bandwidth for all grid points); or (2) a positive numeric vector specifying bandwidths for each grid point (should be the same length as *grid*).
     p : int
@@ -133,7 +133,7 @@ def lpdensity(
 
     # grid
     if grid is None:
-        grid = np.quantile(data, np.arange(0.05, 0.95, 0.05))
+        grid = np.quantile(data, np.linspace(0.05, 0.95, 19))
         ng = len(grid)
     else:
         grid = as_numeric_vector(grid, "Grid points")
