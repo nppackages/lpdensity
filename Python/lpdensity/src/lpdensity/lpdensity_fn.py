@@ -64,8 +64,14 @@ def _local_fit(
         weights = pweights
         mask = index_temp
 
-    design = _poly_matrix(xh, degree)
     kernel_weights = _kernel_values(xh, bandwidth, kernel) * mask
+    # A numerical inverse can succeed even when ties or zero-weight endpoints
+    # leave fewer than degree + 1 distinct values in the local fit.
+    support = xh[(kernel_weights > 0) & (weights > 0)]
+    if not support.size or np.count_nonzero(np.diff(support)) < degree:
+        return np.nan, None
+
+    design = _poly_matrix(xh, degree)
     design_kh_weights = design * kernel_weights[:, None] * weights[:, None]
 
     try:
@@ -80,15 +86,9 @@ def _local_fit(
         / n
     )
 
-    moment_center = (y @ design_kh_weights) / n
-    influence_raw = np.zeros((n, degree + 1))
-    for column in range(degree + 1):
-        if mass_points:
-            cumulative = (np.cumsum(design_kh_weights[::-1, column]) / n)[::-1]
-            expanded = np.repeat(cumulative, freq_unique)
-        else:
-            expanded = np.cumsum(design_kh_weights[:, column] / n)
-        influence_raw[:, column] = (expanded - moment_center[column]) * weights_normal
+    influence_raw = lpbwdensity_fn._influence_matrix(
+        design_kh_weights, y, weights_normal, freq_unique if mass_points else None
+    )
 
     influence = (
         (gram_inv @ influence_raw.T)[derivative, :]
@@ -107,7 +107,7 @@ def __lpdensity_fn(
     Cweights = np.asarray(Cweights, dtype=float).reshape(-1)
     Pweights = np.asarray(Pweights, dtype=float).reshape(-1)
 
-    ii = np.argsort(data)
+    ii = np.argsort(data, kind="stable")
     data = data[ii]
     Cweights = Cweights[ii]
     Pweights = Pweights[ii]

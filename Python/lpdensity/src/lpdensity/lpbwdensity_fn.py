@@ -19,6 +19,25 @@ import statistics as stat
 import pandas as pd
 
 
+# Match R's integrate() and optimize() defaults. The DPI pilot fits depend on
+# these moments, including the triangular kernel values tabulated in Stata.
+_REFERENCE_TOL = np.finfo(float).eps ** 0.25
+
+
+def _minimize_bandwidth(objective, data):
+    return optimize.minimize_scalar(
+        objective,
+        bounds=(np.finfo(float).eps, np.ptp(data)),
+        method="bounded",
+        options={"xatol": _REFERENCE_TOL},
+    ).x
+
+
+def _fallback_bandwidth(data, grid, n_local_min, p):
+    k = min(len(data), max(n_local_min, 20 + p + 1)) - 1
+    return max(np.partition(np.abs(data - point), k)[k] for point in grid)
+
+
 def _as_scalar_bandwidth(value):
     return float(np.asarray(value, dtype=float).reshape(-1)[0])
 
@@ -147,34 +166,40 @@ def _Cgenerate_cached(k, p, low, up, kernel):
 
 
 # Generate G matrix
-# TODO: Fix triangular kernel
-def __Ggenerate(p, low=-1, up=1, kernel="uniform"):
+def __Ggenerate(p, low=-1, up=1, kernel="triangular"):
     return _Ggenerate_cached(p, float(low), float(up), kernel).copy()
 
 
 @lru_cache(maxsize=None)
 def _Ggenerate_cached(p, low, up, kernel):
+    tol = {"epsabs": _REFERENCE_TOL, "epsrel": _REFERENCE_TOL}
+
+    def kernel_product(x, y):
+        if kernel == "uniform":
+            return 0.25
+        if kernel == "epanechnikov":
+            return 0.75**2 * (1 - x**2) * (1 - y**2)
+        return (1 - abs(x)) * (1 - abs(y))
+
     G = np.zeros((p + 1, p + 1))
     for i in range(1, p + 2):
         for j in range(1, p + 2):
 
             def integrand_1(x, y):
-                return (
-                    np.power(x, i) * np.power(y, (j - 1)) * (1 - abs(x)) * (1 - abs(y))
-                )
+                return x**i * y**(j - 1) * kernel_product(x, y)
 
             def integrand_2(x, y):
-                return np.power(x, i - 1) * np.power(y, j) * (1 - abs(x)) * (1 - abs(y))
+                return x**(i - 1) * y**j * kernel_product(x, y)
 
             def x_integral_1(y):
-                return integrate.quad(integrand_1, low, y, args=(y))[0]
+                return integrate.quad(integrand_1, low, y, args=(y,), **tol)[0]
 
             def x_integral_2(y):
-                return integrate.quad(integrand_2, y, up, args=(y))[0]
+                return integrate.quad(integrand_2, y, up, args=(y,), **tol)[0]
 
             G[i - 1, j - 1] = (
-                integrate.quad(x_integral_1, low, up)[0]
-                + integrate.quad(x_integral_2, low, up)[0]
+                integrate.quad(x_integral_1, low, up, **tol)[0]
+                + integrate.quad(x_integral_2, low, up, **tol)[0]
             )
 
     return G
@@ -253,10 +278,12 @@ def __bw_ROT(
     S = __Sgenerate(p=p, low=-1, up=1, kernel=kernel)
     C1 = __Cgenerate(k=p + 1, p=p, low=-1, up=1, kernel=kernel)
     C2 = __Cgenerate(k=p + 2, p=p, low=-1, up=1, kernel=kernel)
-    G = __Ggenerate(p=p, low=-1, up=1, kernel=kernel)
-    S2 = __Tgenerate(p=p, low=-1, up=1, kernel=kernel)
-    bias_dgp[:, 0] = bias_dgp[:, 0] * (np.matmul(inv(S), C1)[v, :])
-    bias_dgp[:, 1] = bias_dgp[:, 1] * (np.matmul(inv(S), C2)[v, :])
+    variance_matrix = (
+        __Ggenerate(p, kernel=kernel) if v > 0 else __Tgenerate(p, kernel=kernel)
+    )
+    S_inv = inv(S)
+    bias_dgp[:, 0] *= (S_inv @ C1)[v, 0]
+    bias_dgp[:, 1] *= (S_inv @ C2)[v, 0]
 
     # variance estimate, sample size added
     sd_dgp = np.zeros((ng, 1))
@@ -264,9 +291,6 @@ def __bw_ROT(
         for j in range(ng):
             temp_1eval = np.array(temp_1.evalf(subs={x: grid[j]}), dtype=np.float64)
             sd_dgp[j, 0] = math.factorial(v) * np.sqrt(temp_1eval / n)
-
-        sd_dgp = sd_dgp * np.sqrt(abs((inv(S) * G * inv(S))[v, v]))
-
     else:
         for j in range(ng):
             # this comes from a higher-order variance expansion. See Lemma 4 in the Appendix of Cattaneo, Jansson and Ma (2019a)
@@ -277,7 +301,7 @@ def __bw_ROT(
                 / (0.5 * (n**2))
             )
 
-        sd_dgp = sd_dgp * np.sqrt(abs((inv(S) * G * inv(S))[v, v]))
+    sd_dgp *= np.sqrt(abs((S_inv @ variance_matrix @ S_inv)[v, v]))
 
     # bandwidth
     h = np.zeros((ng, 1))
@@ -292,13 +316,11 @@ def __bw_ROT(
                 * (bias_dgp[j, 0] + a * bias_dgp[j, 1]) ** 2
                 + sd_dgp[j, 0] ** 2 / a
             )
-        h[j] = optimize.minimize_scalar(
-            opt_f, bounds=(0, max(data) - min(data)), method="bounded"
-        ).x
+        h[j] = _minimize_bandwidth(opt_f, data)
 
     for j in range(ng):
-        if np.isnan(h[j]) == True:
-            h[j] = np.sort(abs(data - grid[j]))[min(n, max(nLocalMin, 20 + p + 1))]
+        if np.isnan(h[j]):
+            h[j] = _fallback_bandwidth(data, [grid[j]], nLocalMin, p)
 
         if regularize == True:
             if nLocalMin > 0:
@@ -319,7 +341,6 @@ def __bw_ROT(
 
 # MSE-IROT Bandwidth function
 # matches R output
-# slightly off only on optimize function
 def __bw_IROT(
     data,
     grid,
@@ -391,10 +412,12 @@ def __bw_IROT(
     S = __Sgenerate(p=p, low=-1, up=1, kernel=kernel)
     C1 = __Cgenerate(k=p + 1, p=p, low=-1, up=1, kernel=kernel)
     C2 = __Cgenerate(k=p + 2, p=p, low=-1, up=1, kernel=kernel)
-    G = __Ggenerate(p=p, low=-1, up=1, kernel=kernel)
-    S2 = __Tgenerate(p=p, low=-1, up=1, kernel=kernel)
-    bias_dgp[:, 0] = bias_dgp[:, 0] * (np.matmul(inv(S), C1)[v, :])
-    bias_dgp[:, 1] = bias_dgp[:, 1] * (np.matmul(inv(S), C2)[v, :])
+    variance_matrix = (
+        __Ggenerate(p, kernel=kernel) if v > 0 else __Tgenerate(p, kernel=kernel)
+    )
+    S_inv = inv(S)
+    bias_dgp[:, 0] *= (S_inv @ C1)[v, 0]
+    bias_dgp[:, 1] *= (S_inv @ C2)[v, 0]
 
     # variance estimate, sample size added
     sd_dgp = np.zeros((ng, 1))
@@ -402,9 +425,6 @@ def __bw_IROT(
         for j in range(ng):
             temp_1eval = np.array(temp_1.evalf(subs={x: grid[j]}), dtype=np.float64)
             sd_dgp[j, 0] = math.factorial(v) * np.sqrt(temp_1eval / n)
-
-        sd_dgp = sd_dgp * np.sqrt(abs((np.matmul(inv(S), np.matmul(G, inv(S))))[v, v]))
-
     else:
         for j in range(ng):
             # this comes from a higher-order variance expansion. See Lemma 4 in the Appendix of Cattaneo, Jansson and Ma (2019a)
@@ -415,7 +435,7 @@ def __bw_IROT(
                 / (0.5 * (n**2))
             )
 
-        sd_dgp = sd_dgp * np.sqrt(abs((np.matmul(inv(S), np.matmul(S2, inv(S))))[v, v]))
+    sd_dgp *= np.sqrt(abs((S_inv @ variance_matrix @ S_inv)[v, v]))
 
     # bandwidth
     if v > 0:
@@ -429,10 +449,10 @@ def __bw_IROT(
             + sum(sd_dgp[:, 0] ** 2) / a
         )
 
-    h = optimize.minimize(opt_f, x0=0.5).x
+    h = _minimize_bandwidth(opt_f, data)
 
-    if np.isnan(h) == True:
-        h = np.sort(abs(data - grid[j]))[min(n, max(nLocalMin, 20 + p + 1))]
+    if np.isnan(h):
+        h = _fallback_bandwidth(data, grid, nLocalMin, p)
 
     if regularize == True:
         for j in range(ng):
@@ -449,6 +469,34 @@ def __bw_IROT(
         h = h * scale_temp
 
     return h
+
+
+def _influence_matrix(weighted_design, cdf, weights_normal, frequencies):
+    """Center reverse cumulative design moments and return one row per observation."""
+    n = len(weights_normal)
+    center = cdf @ weighted_design / n
+    tail = np.cumsum(weighted_design[::-1], axis=0)[::-1] / n
+    if frequencies is not None and len(frequencies) < n:
+        tail = np.repeat(tail, frequencies, axis=0)
+    return (tail - center) * weights_normal[:, None]
+
+
+def _dpi_g_matrix(design, kh, mask, pweights, cdf, weights_normal, v, frequencies):
+    """Use the same pilot variance for pointwise and integrated DPI bandwidths."""
+    n = len(cdf)
+    if v == 0:
+        return design.T @ (design * (pweights[mask] * kh**2)[:, None]) / n
+
+    # Only in-window rows contribute to the sums, but every observation
+    # contributes to the variance of the empirical distribution function.
+    weighted = np.zeros((n, design.shape[1]))
+    weighted[mask] = design * (kh * pweights[mask])[:, None]
+    if frequencies is not None and len(frequencies) < n:
+        ends = np.cumsum(frequencies)
+        weighted = np.add.reduceat(weighted, ends - frequencies, axis=0)
+        cdf = cdf[ends - 1]
+    influence = _influence_matrix(weighted, cdf, weights_normal, frequencies)
+    return influence.T @ influence / n
 
 
 # MSE-optimal bandwidth
@@ -468,7 +516,7 @@ def __bw_MSE(
     nLocalMin,
     nUniqueMin,
 ):
-    ii = np.argsort(data)
+    ii = np.argsort(data, kind="stable")
     data = data[ii]
     Cweights = Cweights[ii]
     Pweights = Pweights[ii]
@@ -500,24 +548,6 @@ def __bw_MSE(
     weights_normal = Cweights * Pweights / sum(Cweights * Pweights) * n
     Cweights = Cweights / sum(Cweights) * n
     Pweights = Pweights / sum(Pweights) * n
-
-    weights_normalUnique = np.cumsum(weights_normal)[indexUnique]
-    if nUnique > 1:
-        weights_normalUnique = weights_normalUnique - np.insert(
-            weights_normalUnique[0 : (nUnique - 1)], 0, 0
-        )
-
-    CweightsUnique = np.cumsum(Cweights)[indexUnique]
-    if nUnique > 1:
-        CweightsUnique = CweightsUnique - np.insert(
-            CweightsUnique[0 : (nUnique - 1)], 0, 0
-        )
-
-    PweightsUnique = np.cumsum(Pweights)[indexUnique]
-    if nUnique > 1:
-        PweightsUnique = PweightsUnique - np.insert(
-            PweightsUnique[0 : (nUnique - 1)], 0, 0
-        )
 
     # Preliminary Bandwidth estimate
     # bandwidth for preasymptotic matrics
@@ -612,7 +642,7 @@ def __bw_MSE(
 
         # kernel function calculations
         Kh_temp = pd.DataFrame(__kernel_fn(Xh_temp, hp1, kernel))
-        # Kh_temp = Kh_temp.mul(Pweights[index_temp], axis=0)
+        Kh_temp = Kh_temp.mul(Pweights[index_temp], axis=0)
         Y_temp = pd.DataFrame(Fn[index_temp])
 
         # try solving matrix inverse
@@ -688,70 +718,10 @@ def __bw_MSE(
         except np.linalg.LinAlgError:
             continue
 
-        # G matrix
-        if v == 0:
-            G_hat = np.matmul(
-                Xh_p_temp.transpose(),
-                Xh_p_temp.mul(Kh_temp.mul(Pweights[index_temp], axis=0) ** 2) / n,
-            )
-        else:
-            if massPoints == True:
-                Y_temp = pd.DataFrame(Fn[indexUnique])
-                Xh_temp = pd.DataFrame(dataUnique - grid[j]) / h1
-                Xh_p_temp = _poly_frame(Xh_temp, range(p + 1))
-                if kernel == "triangular":
-                    Kh_temp = (1 - abs(Xh_temp)) / h1
-                    Kh_temp = Kh_temp.mul(index_temp[indexUnique], axis=0)
-                elif kernel == "uniform":
-                    Kh_temp = index_temp[indexUnique] * 0.5 / h1
-                else:
-                    Kh_temp = 0.75 * (1 - np.power(Xh_temp, 2)) / h1
-                    Kh_temp = Kh_temp.mul(index_temp[indexUnique], axis=0)
-
-                Xh_p_Kh_temp = Xh_p_temp.mul(Kh_temp, axis=0)
-                Xh_p_Kh_Pweights_temp = Xh_p_Kh_temp.mul(PweightsUnique, axis=0)
-
-                F_Xh_p_Kh_temp = (
-                    np.matmul(Y_temp.transpose(), Xh_p_Kh_Pweights_temp) / n
-                )
-
-                G = np.zeros((n, len(Xh_p_Kh_Pweights_temp.columns)))
-                for jj in range(len(Xh_p_Kh_Pweights_temp.columns)):
-                    G[:, jj] = (
-                        np.repeat(
-                            (np.cumsum(Xh_p_Kh_Pweights_temp.iloc[::-1, jj]) / n)[::-1],
-                            freqUnique,
-                        )
-                        - F_Xh_p_Kh_temp.iloc[0, jj]
-                    ) * weights_normal
-
-                G = pd.DataFrame(G)
-                G_hat = np.matmul(G.transpose(), G) / n
-
-            else:
-                Y_temp = pd.DataFrame(Fn)
-                Xh_temp = pd.DataFrame(data - grid[j]) / h1
-                Xh_p_temp = _poly_frame(Xh_temp, range(p + 1))
-                Kh_temp = __kernel_fn(Xh_temp, h1, kernel)
-
-                Xh_p_Kh_temp = Xh_p_temp.mul(Kh_temp, axis=0)
-                Xh_p_Kh_Pweights_temp = Xh_p_Kh_temp.mul(Pweights, axis=0)
-
-                F_Xh_p_Kh_temp = (
-                    np.matmul(Y_temp.transpose(), Xh_p_Kh_Pweights_temp) / n
-                )
-
-                G = np.zeros((n, len(Xh_p_Kh_Pweights_temp.columns)))
-                for jj in range(len(Xh_p_Kh_Pweights_temp.columns)):
-                    G[:, jj] = (
-                        np.repeat(
-                            np.cumsum(Xh_p_Kh_Pweights_temp.iloc[:, jj] / n), freqUnique
-                        )
-                        - F_Xh_p_Kh_temp.iloc[0, jj]
-                    ) * weights_normal
-
-                G = pd.DataFrame(G)
-                G_hat = (np.matmul(G.transpose(), G)) / n
+        G_hat = _dpi_g_matrix(
+            Xh_p_temp.to_numpy(), Kh_temp.to_numpy().ravel(), index_temp,
+            Pweights, Fn, weights_normal, v, freqUnique if massPoints else None,
+        )
 
         # Constants
         const_hat[j, 0] = math.factorial(v) * (np.matmul(S_hat_inv, C_p_hat)).loc[v, 0]
@@ -759,14 +729,14 @@ def __bw_MSE(
 
         if v > 0:
             const_hat[j, 2] = math.factorial(v) * np.sqrt(
-                abs(np.matmul(S_hat_inv, np.matmul(G_hat, S_hat_inv)).loc[v, v])
+                abs((S_hat_inv @ G_hat @ S_hat_inv)[v, v])
                 / (n * h1)
             )
         else:
-            temp_ii = min(max(mean(data <= grid[j]), 1 / n), 1 - 1 / n)
+            temp_ii = min(max(np.mean(data <= grid[j]), 1 / n), 1 - 1 / n)
             const_hat[j, 2] = math.factorial(v) * np.sqrt(
                 abs(
-                    np.matmul(S_hat_inv, np.matmul(G_hat, S_hat_inv)).loc[v, v]
+                    (S_hat_inv @ G_hat @ S_hat_inv)[v, v]
                     / (0.5 * n**2)
                     * h1
                     * temp_ii
@@ -790,13 +760,11 @@ def __bw_MSE(
                 + const_hat[j, 2] ** 2 / a
             )
 
-        h[j] = optimize.minimize_scalar(
-            opt_f, bounds=(0, max(data) - min(data)), method="bounded"
-        ).x
+        h[j] = _minimize_bandwidth(opt_f, data)
 
     for j in range(ng):
-        if np.isnan(h[j]) == True:
-            h[j] = np.sort(abs(data - grid[j]))[min(n, max(nLocalMin, 20 + p + 1))]
+        if np.isnan(h[j]):
+            h[j] = _fallback_bandwidth(data, [grid[j]], nLocalMin, p)
 
         if regularize == True:
             if nLocalMin > 0:
@@ -834,9 +802,8 @@ def __bw_IMSE(
     nLocalMin,
     nUniqueMin,
 ):
-    ii = np.argsort(data)
+    ii = np.argsort(data, kind="stable")
     data = data[ii]
-    # Cweights = Cweights.reset_index(drop=True)
     Cweights = Cweights[ii]
     Pweights = Pweights[ii]
     n = len(data)
@@ -867,20 +834,6 @@ def __bw_IMSE(
     weights_normal = Cweights * Pweights / sum(Cweights * Pweights) * n
     Cweights = Cweights / sum(Cweights) * n
     Pweights = Pweights / sum(Pweights) * n
-
-    weights_normalUnique = np.cumsum(weights_normal)[indexUnique]
-    if nUnique > 1:
-        weights_normalUnique = weights_normalUnique - np.insert(
-            weights_normalUnique[:-1], 0, 0
-        )
-
-    CweightsUnique = np.cumsum(Cweights)[indexUnique]
-    if nUnique > 1:
-        CweightsUnique = CweightsUnique - np.insert(CweightsUnique[:-1], 0, 0)
-
-    PweightsUnique = np.cumsum(Pweights)[indexUnique]
-    if nUnique > 1:
-        PweightsUnique = PweightsUnique - np.insert(PweightsUnique[:-1], 0, 0)
 
     # Preliminary Bandwidth estimate
     # bandwidth for preasymptotic matrics
@@ -975,7 +928,7 @@ def __bw_IMSE(
 
         # kernel function calculations
         Kh_temp = pd.DataFrame(__kernel_fn(Xh_temp, hp1, kernel))
-        # Kh_temp = Kh_temp.mul(Pweights[index_temp], axis=0)
+        Kh_temp = Kh_temp.mul(Pweights[index_temp], axis=0)
         Y_temp = pd.DataFrame(Fn[index_temp])
 
         # try solving matrix inverse
@@ -1051,72 +1004,10 @@ def __bw_IMSE(
         except np.linalg.LinAlgError:
             continue
 
-        # G matrix
-        if v == 0:
-            G_hat = np.matmul(
-                Xh_p_temp,
-                Xh_p_temp.mul(Kh_temp.mul(Pweights[index_temp], axis=0) ** 2) / n,
-            )
-        else:
-            if massPoints == True:
-                Y_temp = pd.DataFrame(Fn[indexUnique])
-                Xh_temp = pd.DataFrame(dataUnique - grid[j]) / h1
-                Xh_p_temp = _poly_frame(Xh_temp, range(p + 1))
-
-                if kernel == "triangular":
-                    Kh_temp = (1 - abs(Xh_temp)) / h1
-                    Kh_temp = Kh_temp.mul(index_temp[indexUnique], axis=0)
-                elif kernel == "uniform":
-                    Kh_temp = index_temp[indexUnique] * 0.5 / h1
-                else:
-                    Kh_temp = 0.75 * (1 - np.power(Xh_temp, 2)) / h1
-                    Kh_temp = Kh_temp.mul(index_temp[indexUnique], axis=0)
-
-                Xh_p_Kh_temp = Xh_p_temp.mul(Kh_temp, axis=0)
-                Xh_p_Kh_Pweights_temp = Xh_p_Kh_temp.mul(PweightsUnique, axis=0)
-
-                F_Xh_p_Kh_temp = (
-                    np.matmul(Y_temp.transpose(), Xh_p_Kh_Pweights_temp) / n
-                )
-
-                G = np.zeros((n, len(Xh_p_Kh_Pweights_temp.columns)))
-                # TODO: compare to R
-                for jj in range(len(Xh_p_Kh_Pweights_temp.columns)):
-                    G[:, jj] = (
-                        np.repeat(
-                            (np.cumsum(Xh_p_Kh_Pweights_temp.iloc[::-1, jj - 2]) / n)[
-                                ::-1
-                            ],
-                            freqUnique,
-                        )
-                        - F_Xh_p_Kh_temp.iloc[0, jj]
-                    ) * weights_normal
-
-                G = pd.DataFrame(G)
-                G_hat = np.matmul(G.transpose(), G) / n
-
-            else:
-                Y_temp = pd.DataFrame(Fn)
-                Xh_temp = pd.DataFrame(data - grid[j]) / h1
-                Xh_p_temp = _poly_frame(Xh_temp, range(p + 1))
-                Kh_temp = __kernel_fn(Xh_temp, h1, kernel)
-
-                Xh_p_Kh_temp = Xh_p_temp.mul(Kh_temp, axis=0)
-                Xh_p_Kh_Pweights_temp = Xh_p_Kh_temp.mul(Pweights, axis=0)
-
-                F_Xh_p_Kh_temp = (
-                    np.matmul(Y_temp.transpose(), Xh_p_Kh_Pweights_temp) / n
-                )
-
-                G = np.zeros((n, len(Xh_p_Kh_Pweights_temp.columns)))
-                for jj in range(len(Xh_p_Kh_Pweights_temp.columns)):
-                    G[:, jj] = (
-                        np.cumsum(Xh_p_Kh_Pweights_temp.iloc[:, jj] / n)
-                        - F_Xh_p_Kh_temp.iloc[0, jj]
-                    ) * weights_normal
-
-                G = pd.DataFrame(G)
-                G_hat = (np.matmul(G.transpose(), G)) / n
+        G_hat = _dpi_g_matrix(
+            Xh_p_temp.to_numpy(), Kh_temp.to_numpy().ravel(), index_temp,
+            Pweights, Fn, weights_normal, v, freqUnique if massPoints else None,
+        )
 
         # Constants
         const_hat[j, 0] = math.factorial(v) * (np.matmul(S_hat_inv, C_p_hat)).loc[v, 0]
@@ -1124,14 +1015,14 @@ def __bw_IMSE(
 
         if v > 0:
             const_hat[j, 2] = math.factorial(v) * np.sqrt(
-                abs(np.matmul(S_hat_inv, np.matmul(G_hat, S_hat_inv)).loc[v, v])
+                abs((S_hat_inv @ G_hat @ S_hat_inv)[v, v])
                 / (n * h1)
             )
         else:
-            temp_ii = min(max(mean(data <= grid[j]), 1 / n), 1 - 1 / n)
+            temp_ii = min(max(np.mean(data <= grid[j]), 1 / n), 1 - 1 / n)
             const_hat[j, 2] = math.factorial(v) * np.sqrt(
                 abs(
-                    np.matmul(S_hat_inv, np.matmul(G_hat, S_hat_inv)).loc[v, v]
+                    (S_hat_inv @ G_hat @ S_hat_inv)[v, v]
                     / (0.5 * n**2)
                     * h1
                     * temp_ii
@@ -1154,12 +1045,10 @@ def __bw_IMSE(
             + sum(const_hat[:, 2] ** 2) / a
         )
 
-    h = optimize.minimize_scalar(
-        opt_f, bounds=(0, max(data) - min(data)), method="bounded"
-    ).x
+    h = _minimize_bandwidth(opt_f, data)
 
-    if np.isnan(h) == True:
-        h = max(h, np.sort(abs(data - grid[j]))[min(n, max(nLocalMin, 20 + p + 1))])
+    if np.isnan(h):
+        h = _fallback_bandwidth(data, grid, nLocalMin, p)
 
     if regularize == True:
         for j in range(ng):
